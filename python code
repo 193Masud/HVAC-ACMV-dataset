@@ -1,0 +1,729 @@
+# ============================================================
+# DAMPER LEAKAGE FAULT DATA LIBRARY — ANALYSIS NOTEBOOK
+# Run each cell block sequentially in Google Colab
+# ============================================================
+
+# %%
+# ============================================================
+# CELL 1: Mount Drive + Imports + Configuration
+# ============================================================
+from google.colab import drive
+drive.mount('/content/drive')
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.backends.backend_pdf import PdfPages
+import seaborn as sns
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (classification_report, confusion_matrix,
+                             ConfusionMatrixDisplay, accuracy_score,
+                             precision_score, recall_score, f1_score)
+from sklearn.preprocessing import StandardScaler
+import warnings
+warnings.filterwarnings('ignore')
+
+# ---- File paths ----/content/drive/MyDrive/frp (1)/base 2/eplusout_hourly.csv
+BASE_CSV   = '/content/drive/MyDrive/frp (1)/base 2/eplusout_hourly.csv'
+FAULT_ROOT = '/content/drive/MyDrive/frp (1)/Fault data damper leakage_converted_csv'
+SEVERITIES = [10, 20, 30, 40, 50]
+FAULT_CSVS = {s: f'{FAULT_ROOT}/{s}/eplusout_hourly.csv' for s in SEVERITIES}
+
+OUTPUT_DIR = '/content/drive/MyDrive/frp (1)/results2'
+import os; os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ---- Plot style ----
+plt.rcParams.update({
+    'font.family':    'Times New Roman',
+    'font.size':      10,
+    'axes.titlesize': 11,
+    'axes.labelsize': 10,
+    'legend.fontsize': 9,
+    'figure.dpi':     150,
+})
+SIM_YEAR = 2024  # reference year for timestamp reconstruction
+
+# Severity color map: green (healthy) → deep red (50%)
+COLORS = {
+    0:  '#2CA02C',   # green
+    10: '#FF7F0E',   # orange
+    20: '#D62728',   # red
+    30: '#9467BD',   # purple
+    40: '#8C564B',   # brown
+    50: '#1F77B4',   # blue
+}
+print("Setup complete.")
+
+
+# %%
+# ============================================================
+# CELL 2: EnergyPlus Timestamp Parser
+# ============================================================
+import re
+from datetime import datetime, timedelta
+
+def parse_ep_timestamps(series, year=SIM_YEAR):
+    """
+    Parse EnergyPlus 'Date/Time' column.
+    Handles formats: ' 1/ 1 01:00:00', '01/01 24:00:00' etc.
+    EnergyPlus uses 24:00:00 to denote end-of-day (=00:00:00 next day).
+    Returns a DatetimeIndex.
+    """
+    parsed = []
+    for raw in series:
+        s = str(raw).strip()
+        m = re.match(r'(\d{1,2})/\s*(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})', s)
+        if not m:
+            parsed.append(pd.NaT)
+            continue
+        mo, dy, hr, mn, sc = [int(x) for x in m.groups()]
+        if hr == 24:
+            base = datetime(year, mo, dy, 0, mn, sc)
+            parsed.append(base + timedelta(days=1))
+        else:
+            parsed.append(datetime(year, mo, dy, hr, mn, sc))
+    return pd.DatetimeIndex(parsed)
+
+
+def load_ep_csv(filepath, severity_label):
+    """Load one EnergyPlus hourly CSV, parse timestamps, add severity column."""
+    df = pd.read_csv(filepath, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    # Find the Date/Time column (EnergyPlus sometimes names it slightly differently)
+    dt_col = [c for c in df.columns if 'Date/Time' in c or 'date/time' in c.lower() or 'DateTime' in c]
+    if not dt_col:
+        raise ValueError(f"No Date/Time column found in {filepath}. "
+                         f"Columns: {list(df.columns[:5])}")
+    dt_col = dt_col[0]
+
+    df['Timestamp'] = parse_ep_timestamps(df[dt_col], year=SIM_YEAR)
+    df = df.drop(columns=[dt_col])
+    df = df.set_index('Timestamp')
+
+    # Drop any non-numeric columns
+    df = df.apply(pd.to_numeric, errors='coerce')
+    df['Severity'] = severity_label
+    return df
+
+print("Timestamp parser defined.")
+
+
+# %%
+# ============================================================
+# CELL 3: Load & Merge All Datasets
+# ============================================================
+print("Loading baseline...")
+df_base = load_ep_csv(BASE_CSV, severity_label=0)
+all_dfs = [df_base]
+
+for sev in SEVERITIES:
+    print(f"Loading {sev}% fault...")
+    df_fault = load_ep_csv(FAULT_CSVS[sev], severity_label=sev)
+    all_dfs.append(df_fault)
+
+# Align columns: keep only columns that exist in ALL scenarios
+common_cols = set(df_base.columns)
+for df in all_dfs[1:]:
+    common_cols &= set(df.columns)
+common_cols = sorted(common_cols)
+
+all_dfs = [df[common_cols] for df in all_dfs]
+master = pd.concat(all_dfs, axis=0)
+
+print(f"\n{'='*50}")
+print(f"Master dataset shape: {master.shape}")
+print(f"Severity distribution:\n{master['Severity'].value_counts().sort_index()}")
+print(f"Date range: {master.index.min()} → {master.index.max()}")
+print(f"\nTotal columns (signals + Severity): {len(master.columns)}")
+
+# Quick column preview
+signal_cols = [c for c in master.columns if c != 'Severity']
+print(f"\nFirst 10 column names (signal preview):")
+for c in signal_cols[:10]:
+    print(f"  {c}")
+print("  ...")
+print(f"\nLast 5 column names:")
+for c in signal_cols[-5:]:
+    print(f"  {c}")
+
+
+# %%
+# ============================================================
+# CELL 4: Auto-Categorize Signals — Electrical vs Mechanical
+# ============================================================
+# EnergyPlus column names carry unit/type info in brackets.
+# We classify by keyword matching on the column string.
+
+ELECTRICAL_KEYWORDS = [
+    'electric power', 'electric energy', 'electricity', 'electric rate',
+    'electric demand', 'generator electric', 'battery electric',
+]
+MECHANICAL_KEYWORDS = [
+    'temperature', 'mass flow', 'air flow', 'flow rate', 'air mass flow',
+    'volume flow', 'static pressure', 'pressure', 'cooling rate', 'cooling energy',
+    'heat gain', 'heat transfer', 'humidity', 'enthalpy', 'velocity',
+    'sensible', 'latent', 'supply air', 'return air', 'outdoor air',
+    'mixed air', 'thermal', 'zone air', 'wetted area', 'fan rise',
+    'fan heat', 'fan delta', 'chilled water', 'coil total', 'coil sensible',
+]
+
+def categorize_signal(col_name):
+    cl = col_name.lower()
+    for kw in ELECTRICAL_KEYWORDS:
+        if kw in cl:
+            return 'electrical'
+    for kw in MECHANICAL_KEYWORDS:
+        if kw in cl:
+            return 'mechanical'
+    return 'other'
+
+categories = {col: categorize_signal(col) for col in signal_cols}
+elec_cols  = [c for c, cat in categories.items() if cat == 'electrical']
+mech_cols  = [c for c, cat in categories.items() if cat == 'mechanical']
+other_cols = [c for c, cat in categories.items() if cat == 'other']
+
+print(f"Electrical signals : {len(elec_cols)}")
+print(f"Mechanical signals : {len(mech_cols)}")
+print(f"Uncategorized      : {len(other_cols)}")
+
+print(f"\nAll ELECTRICAL columns:")
+for c in elec_cols:
+    print(f"  {c}")
+
+print(f"\nSample MECHANICAL columns (first 20):")
+for c in mech_cols[:20]:
+    print(f"  {c}")
+
+# ---- ACTION: Review the printout above. If any signals are miscategorized,
+#              add keywords to ELECTRICAL_KEYWORDS or MECHANICAL_KEYWORDS above
+#              and re-run this cell. ----
+
+
+# %%
+# ============================================================
+# CELL 5: Filter System-Off Hours
+# ============================================================
+# System-off hours: fan power ≈ 0. We find the best proxy
+# column (highest-signal fan power column) and threshold at 1% of its max.
+
+# Try to auto-detect a fan power column
+fan_candidates = [c for c in elec_cols if 'fan' in c.lower() and
+                  ('power' in c.lower() or 'rate' in c.lower() or 'electric' in c.lower())]
+if not fan_candidates:
+    # Fallback: any electrical column
+    fan_candidates = elec_cols[:3]
+
+print("Fan proxy candidates:")
+for c in fan_candidates:
+    print(f"  {c}")
+
+# Use the first good candidate
+FAN_COL = fan_candidates[0]
+print(f"\nUsing '{FAN_COL}' to detect system-off hours.")
+
+threshold = master.groupby('Severity')[FAN_COL].transform('max') * 0.01
+mask_on = master[FAN_COL] > threshold
+
+print(f"Total rows           : {len(master)}")
+print(f"Operational rows     : {mask_on.sum()} ({100*mask_on.mean():.1f}%)")
+print(f"System-off rows      : {(~mask_on).sum()} ({100*(~mask_on).mean():.1f}%)")
+
+master_op = master[mask_on].copy()
+print(f"\nFiltered dataset shape: {master_op.shape}")
+
+
+# %%
+# ============================================================
+# CELL 6: Save Master Dataset
+# ============================================================
+MASTER_PATH = f'{OUTPUT_DIR}/master_hourly_all_severities.csv'
+master_op.reset_index().to_csv(MASTER_PATH, index=False)
+print(f"Master dataset saved → {MASTER_PATH}")
+print(f"Shape: {master_op.shape}")
+print(f"Columns: {list(master_op.columns[:5])} ... ({len(master_op.columns)} total)")
+print("\n--- DATASET COMPLETE. Review Cell 4 printout before proceeding. ---")
+
+
+# %%
+# ============================================================
+# CELL 7: Sensitivity Analysis — Relative Change Formula
+# ============================================================
+# ΔRel(signal, severity) = (mean_faulty − mean_baseline) / |mean_baseline| × 100 [%]
+# Mean|ΔRel|(signal) = mean of |ΔRel| across all fault severity levels
+# ============================================================
+
+# Split baseline and fault data (operational hours only)
+base_op   = master_op[master_op['Severity'] == 0]
+faults_op = master_op[master_op['Severity'] != 0]
+
+# Mean per signal per severity (operational hours)
+mean_baseline = base_op[signal_cols].mean()
+mean_by_sev   = master_op.groupby('Severity')[signal_cols].mean()
+
+# Relative change for each signal at each severity
+rel_change = pd.DataFrame(index=SEVERITIES, columns=signal_cols, dtype=float)
+for sev in SEVERITIES:
+    for col in signal_cols:
+        base_val = mean_baseline[col]
+        if abs(base_val) < 1e-9:           # avoid divide-by-zero for constant-zero cols
+            rel_change.loc[sev, col] = np.nan
+        else:
+            rel_change.loc[sev, col] = (mean_by_sev.loc[sev, col] - base_val) / abs(base_val) * 100
+
+# Sensitivity score = mean absolute relative change across all fault severities
+sensitivity = rel_change.abs().mean(axis=0).rename('Mean_AbsRelChange_%')
+sensitivity = sensitivity.dropna().sort_values(ascending=False)
+
+# Add category tag
+sensitivity = sensitivity.reset_index()
+sensitivity.columns = ['Signal', 'Mean_AbsRelChange_%']
+sensitivity['Category'] = sensitivity['Signal'].map(categories)
+
+# Save full sensitivity table
+SENS_PATH = f'{OUTPUT_DIR}/sensitivity_all_signals.csv'
+sensitivity.to_csv(SENS_PATH, index=False)
+print(f"Full sensitivity table saved → {SENS_PATH}")
+print(f"\nTop 20 signals overall:")
+print(sensitivity.head(20).to_string(index=False))
+
+
+# %%
+# ============================================================
+# CELL 8: Top 5 Electrical + Top 5 Mechanical
+# ============================================================
+top5_elec = (sensitivity[sensitivity['Category'] == 'electrical']
+             .head(5)['Signal'].tolist())
+top5_mech = (sensitivity[sensitivity['Category'] == 'mechanical']
+             .head(5)['Signal'].tolist())
+
+print("TOP 5 ELECTRICAL SIGNALS (by Mean |ΔRel|):")
+for i, s in enumerate(top5_elec, 1):
+    val = sensitivity[sensitivity['Signal'] == s]['Mean_AbsRelChange_%'].values[0]
+    print(f"  {i}. {s}  →  {val:.2f}%")
+
+print("\nTOP 5 MECHANICAL SIGNALS (by Mean |ΔRel|):")
+for i, s in enumerate(top5_mech, 1):
+    val = sensitivity[sensitivity['Signal'] == s]['Mean_AbsRelChange_%'].values[0]
+    print(f"  {i}. {s}  →  {val:.2f}%")
+
+# ---- Sensitivity bar chart: top 5 per category side-by-side ----
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+for ax, sigs, title in zip(
+    axes,
+    [top5_elec, top5_mech],
+    ['Top 5 Electrical Signals', 'Top 5 Mechanical Signals']
+):
+    vals = [sensitivity[sensitivity['Signal'] == s]['Mean_AbsRelChange_%'].values[0]
+            for s in sigs]
+    short_names = [s.split(':')[-1].split('[')[0].strip()[:40] for s in sigs]
+    bars = ax.barh(short_names[::-1], vals[::-1],
+                   color=['#D62728' if title.startswith('Top 5 E') else '#1F77B4'] * 5,
+                   edgecolor='black', linewidth=0.5, alpha=0.85)
+    ax.set_xlabel('Mean |Relative Change| [%]', fontsize=10)
+    ax.set_title(title, fontsize=11, fontweight='bold')
+    ax.axvline(0, color='black', linewidth=0.8)
+    for bar, val in zip(bars, vals[::-1]):
+        ax.text(bar.get_width() + 0.3, bar.get_y() + bar.get_height()/2,
+                f'{val:.1f}%', va='center', fontsize=9)
+    ax.grid(axis='x', alpha=0.3)
+    ax.spines[['top', 'right']].set_visible(False)
+
+fig.suptitle('Signal Sensitivity Ranking — Damper Leakage Fault\n'
+             '(Mean Absolute Relative Change vs. Healthy Baseline, 10–50% Severity)',
+             fontsize=12, fontweight='bold')
+plt.tight_layout()
+plt.savefig(f'{OUTPUT_DIR}/fig_sensitivity_top5.pdf', bbox_inches='tight')
+plt.savefig(f'{OUTPUT_DIR}/fig_sensitivity_top5.png', dpi=300, bbox_inches='tight')
+plt.show()
+print("Sensitivity bar chart saved.")
+
+
+# %%
+# ============================================================
+# CELL 9: Select Representative Day (Peak Cooling Day)
+# ============================================================
+# Use the baseline operational data.
+# Pick the day with the highest total cooling electricity as representative.
+
+# Find the best cooling proxy column
+cool_candidates = [c for c in elec_cols if 'cool' in c.lower()]
+if not cool_candidates:
+    cool_candidates = [c for c in elec_cols if 'coil' in c.lower()]
+if not cool_candidates:
+    cool_candidates = [elec_cols[0]]  # fallback
+
+COOL_COL = cool_candidates[0]
+print(f"Using '{COOL_COL}' to identify peak cooling day.")
+
+# Daily total cooling in baseline
+daily_cool = base_op[COOL_COL].resample('D').sum()
+peak_day   = daily_cool.idxmax().date()
+print(f"Peak cooling day in baseline: {peak_day}")
+print(f"Daily total ({peak_day}): {daily_cool.max():.2f} kWh")
+
+# Extract that day from all severities
+peak_str = str(peak_day)
+day_data  = master_op[master_op.index.date == pd.to_datetime(peak_str).date()]
+print(f"\nRows on peak day across all severities: {len(day_data)}")
+print(f"Severities present: {sorted(day_data['Severity'].unique())}")
+
+
+# %%
+# ============================================================
+# CELL 10: One-Day Plot — Top 5 ELECTRICAL Signals
+# ============================================================
+# 5 panels (one per signal), 6 lines per panel (one per severity level)
+
+def make_severity_day_plot(day_df, signals, title, filename_prefix):
+    """
+    Multi-panel plot: one row per signal, one line per severity.
+    """
+    n = len(signals)
+    fig, axes = plt.subplots(n, 1, figsize=(12, 3.2 * n), sharex=True)
+    if n == 1:
+        axes = [axes]
+
+    hours = np.arange(24)
+    sevs_present = sorted(day_df['Severity'].unique())
+
+    for ax, sig in zip(axes, signals):
+        for sev in sevs_present:
+            sub = day_df[day_df['Severity'] == sev][sig]
+            if len(sub) == 0:
+                continue
+            # Align to hours 0-23
+            sub.index = sub.index.hour
+            sub = sub.groupby(sub.index).mean()  # in case of duplicates
+            ax.plot(sub.index, sub.values,
+                    color=COLORS[sev],
+                    linewidth=1.8,
+                    label=f'S{sev}%' if sev > 0 else 'Healthy (S0)',
+                    alpha=0.9)
+
+        # Short label: extract variable name between ':' and '['
+        short = sig.split(':')[-1].split('[')[0].strip()
+        unit_match = sig[sig.find('[')+1:sig.find(']')] if '[' in sig else ''
+        ax.set_ylabel(f'{short}\n[{unit_match}]', fontsize=9)
+        ax.grid(alpha=0.3)
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.set_xlim(0, 23)
+
+    # Shared legend on top
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='upper center', ncol=len(sevs_present),
+               frameon=True, fontsize=9, bbox_to_anchor=(0.5, 1.01))
+
+    axes[-1].set_xlabel('Hour of Day', fontsize=10)
+    axes[-1].set_xticks(range(0, 24, 2))
+
+    fig.suptitle(f'{title}\nRepresentative Day: {peak_day} (Peak Cooling Day, KL TMY)',
+                 fontsize=11, fontweight='bold', y=1.03)
+    plt.tight_layout()
+    plt.savefig(f'{OUTPUT_DIR}/{filename_prefix}.pdf', bbox_inches='tight')
+    plt.savefig(f'{OUTPUT_DIR}/{filename_prefix}.png', dpi=300, bbox_inches='tight')
+    plt.show()
+    print(f"Saved → {filename_prefix}")
+
+
+# Plot top 5 electrical
+make_severity_day_plot(
+    day_data,
+    signals        = top5_elec,
+    title          = 'Electrical Signal Response to Damper Leakage Severity',
+    filename_prefix= 'fig_electrical_top5_oneday'
+)
+
+
+# %%
+# ============================================================
+# CELL 11: One-Day Plot — Top 5 MECHANICAL Signals
+# ============================================================
+make_severity_day_plot(
+    day_data,
+    signals        = top5_mech,
+    title          = 'Mechanical Signal Response to Damper Leakage Severity',
+    filename_prefix= 'fig_mechanical_top5_oneday'
+)
+
+
+# %%
+# ============================================================
+# CELL 12: FIR Analysis (Annual Fault Impact Ratio)
+# ============================================================
+# FIR(S_n) = (E_faulty(S_n) - E_baseline) / E_baseline × 100 [%]
+# Applied per signal and also to the total-site electricity.
+#
+# Total site electricity = sum of all electrical signal annual totals.
+# Energy columns: those with [J] units → convert to kWh (/3600000)
+# Power columns:  those with [W] units → multiply by timestep (1h) → Wh → /1000 = kWh
+
+# Detect energy [J] vs power [W] in electrical cols
+def annual_kwh(col, df):
+    """Return annual kWh for one signal column across a severity-filtered df."""
+    if '[j]' in col.lower() or '[j]' in col:
+        return df[col].sum() / 3.6e6   # J → kWh
+    elif '[w]' in col.lower():
+        return df[col].sum() / 1000.0  # W × 1h per row → Wh → kWh (hourly data)
+    else:
+        return df[col].sum()           # unknown unit, sum as-is
+
+# Annual energy per severity per electrical column
+energy_table = {}
+for sev in [0] + SEVERITIES:
+    sub = master_op[master_op['Severity'] == sev]
+    energy_table[sev] = {col: annual_kwh(col, sub) for col in elec_cols}
+
+energy_df = pd.DataFrame(energy_table).T
+energy_df.index.name = 'Severity'
+
+# Total site electricity per severity
+energy_df['TOTAL_kWh'] = energy_df.sum(axis=1)
+
+# FIR for each signal and for TOTAL
+fir_table = pd.DataFrame(index=SEVERITIES)
+base_energy = energy_df.loc[0]
+for col in list(elec_cols) + ['TOTAL_kWh']:
+    if abs(base_energy[col]) > 0:
+        fir_table[col] = [(energy_df.loc[s, col] - base_energy[col]) / abs(base_energy[col]) * 100
+                          for s in SEVERITIES]
+
+fir_table.index.name = 'Severity'
+fir_table.to_csv(f'{OUTPUT_DIR}/fir_table.csv')
+
+print("Annual energy summary [kWh]:")
+print(energy_df[['TOTAL_kWh']].join(
+    energy_df[elec_cols[:4]]).to_string())
+print("\nFIR summary [%]:")
+print(fir_table[['TOTAL_kWh']].to_string())
+
+# ---- FIR plot (total site + top 3 electrical) ----
+plot_cols = ['TOTAL_kWh'] + [c for c in top5_elec if c in fir_table.columns][:3]
+plot_labels = [
+    'Total Site Electricity'
+] + [c.split(':')[-1].split('[')[0].strip()[:30] for c in plot_cols[1:]]
+
+x = np.arange(len(SEVERITIES))
+width = 0.18
+
+fig, ax = plt.subplots(figsize=(10, 5))
+for i, (col, label) in enumerate(zip(plot_cols, plot_labels)):
+    if col not in fir_table.columns:
+        continue
+    offset = (i - len(plot_cols) / 2) * width + width / 2
+    bars = ax.bar(x + offset, fir_table[col], width,
+                  label=label, edgecolor='black', linewidth=0.5, alpha=0.85)
+
+ax.axhline(0, color='black', linewidth=1.0, linestyle='--')
+ax.set_xticks(x)
+ax.set_xticklabels([f'{s}%' for s in SEVERITIES])
+ax.set_xlabel('Damper Leakage Severity', fontsize=10)
+ax.set_ylabel('Fault Impact Ratio (FIR) [%]', fontsize=10)
+ax.set_title('Fault Impact Ratio — Damper Leakage vs. Healthy Baseline\n'
+             '(Annual, Kuala Lumpur TMY, ORNL FRP Reference Building)',
+             fontsize=11, fontweight='bold')
+ax.legend(fontsize=9, frameon=True)
+ax.grid(axis='y', alpha=0.3)
+ax.spines[['top', 'right']].set_visible(False)
+
+plt.tight_layout()
+plt.savefig(f'{OUTPUT_DIR}/fig_fir_analysis.pdf', bbox_inches='tight')
+plt.savefig(f'{OUTPUT_DIR}/fig_fir_analysis.png', dpi=300, bbox_inches='tight')
+plt.show()
+print("FIR chart saved.")
+
+
+# %%
+# ============================================================
+# CELL 13: Binary Classification
+# ============================================================
+# Label: 0 = Healthy (Severity 0), 1 = Faulty (Severity 10–50 combined)
+# Features: top 5 electrical + top 5 mechanical (10 signals)
+# Method: Random Forest (no hyperparameter tuning — baseline result)
+# Split: 80/20, stratified, shuffled
+
+FEATURE_COLS = top5_elec + top5_mech
+# Keep only features that actually exist in master_op
+FEATURE_COLS = [c for c in FEATURE_COLS if c in master_op.columns]
+print(f"Features used ({len(FEATURE_COLS)}): {FEATURE_COLS}\n")
+
+# Prepare feature matrix and binary labels
+X = master_op[FEATURE_COLS].copy()
+y = (master_op['Severity'] != 0).astype(int)  # 0=healthy, 1=faulty
+
+# Drop rows with NaN in features
+valid = X.notna().all(axis=1)
+X, y = X[valid], y[valid]
+
+print(f"Class distribution:")
+print(f"  Healthy (0): {(y==0).sum()} samples ({100*(y==0).mean():.1f}%)")
+print(f"  Faulty  (1): {(y==1).sum()} samples ({100*(y==1).mean():.1f}%)")
+
+# Train/test split — stratified to maintain class balance
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.20, random_state=42, shuffle=True, stratify=y
+)
+print(f"\nTrain: {len(X_train)} | Test: {len(X_test)}")
+
+# Scale features
+scaler  = StandardScaler()
+X_train_sc = scaler.fit_transform(X_train)
+X_test_sc  = scaler.transform(X_test)
+
+# Train Random Forest
+rf = RandomForestClassifier(n_estimators=200, max_depth=None,
+                             random_state=42, n_jobs=-1)
+rf.fit(X_train_sc, y_train)
+
+# Predictions
+y_pred = rf.predict(X_test_sc)
+y_prob = rf.predict_proba(X_test_sc)[:, 1]
+
+# Metrics
+acc  = accuracy_score(y_test, y_pred)
+prec = precision_score(y_test, y_pred)
+rec  = recall_score(y_test, y_pred)
+f1   = f1_score(y_test, y_pred)
+
+print("\n" + "="*45)
+print(f"{'BINARY CLASSIFICATION RESULTS':^45}")
+print("="*45)
+print(f"  Accuracy  : {acc*100:.2f}%")
+print(f"  Precision : {prec*100:.2f}%")
+print(f"  Recall    : {rec*100:.2f}%")
+print(f"  F1-Score  : {f1*100:.2f}%")
+print("="*45)
+print("\nFull Classification Report:")
+print(classification_report(y_test, y_pred,
+                            target_names=['Healthy', 'Faulty']))
+
+# Save metrics
+metrics_df = pd.DataFrame({
+    'Metric': ['Accuracy', 'Precision', 'Recall', 'F1-Score'],
+    'Value_%': [acc*100, prec*100, rec*100, f1*100]
+})
+metrics_df.to_csv(f'{OUTPUT_DIR}/classification_metrics.csv', index=False)
+
+
+# %%
+# ============================================================
+# CELL 14: Classification Plots — Confusion Matrix + Feature Importance
+# ============================================================
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+# ---- Confusion matrix ----
+cm = confusion_matrix(y_test, y_pred)
+disp = ConfusionMatrixDisplay(cm, display_labels=['Healthy', 'Faulty'])
+disp.plot(ax=axes[0], colorbar=False, cmap='Blues')
+axes[0].set_title('Confusion Matrix\n(Test Set, 20%)', fontsize=11, fontweight='bold')
+# Annotate with percentages
+total = cm.sum()
+for i in range(cm.shape[0]):
+    for j in range(cm.shape[1]):
+        axes[0].text(j, i + 0.3, f'({cm[i,j]/total*100:.1f}%)',
+                     ha='center', fontsize=9, color='gray')
+
+# ---- Feature importance ----
+importances = pd.Series(rf.feature_importances_, index=FEATURE_COLS)
+importances = importances.sort_values(ascending=True)
+short_names = [s.split(':')[-1].split('[')[0].strip()[:35] for s in importances.index]
+feat_cats   = [categories.get(s, 'other') for s in importances.index]
+bar_colors  = ['#D62728' if c == 'electrical' else '#1F77B4' for c in feat_cats]
+
+axes[1].barh(short_names, importances.values,
+             color=bar_colors, edgecolor='black', linewidth=0.4, alpha=0.85)
+axes[1].set_xlabel('Feature Importance (Mean Decrease Impurity)', fontsize=10)
+axes[1].set_title('Random Forest Feature Importance\n'
+                  '(Red=Electrical, Blue=Mechanical)', fontsize=11, fontweight='bold')
+axes[1].grid(axis='x', alpha=0.3)
+axes[1].spines[['top', 'right']].set_visible(False)
+
+plt.tight_layout()
+plt.savefig(f'{OUTPUT_DIR}/fig_classification_results.pdf', bbox_inches='tight')
+plt.savefig(f'{OUTPUT_DIR}/fig_classification_results.png', dpi=300, bbox_inches='tight')
+plt.show()
+print("Classification figures saved.")
+
+
+# %%
+# ============================================================
+# CELL 15: Full Sensitivity Heatmap (All Severities × Top 20 Signals)
+# ============================================================
+# This is the paper's Table 3 visualized as a heatmap.
+
+top20 = sensitivity.head(20)['Signal'].tolist()
+heat_data = rel_change[top20].T  # signals × severities
+
+short_labels = [s.split(':')[-1].split('[')[0].strip()[:40] for s in top20]
+cat_labels   = [f"[{categories.get(s,'?')[0].upper()}] {lbl}"
+                for s, lbl in zip(top20, short_labels)]
+
+fig, ax = plt.subplots(figsize=(9, 10))
+sns.heatmap(
+    heat_data.astype(float),
+    ax=ax,
+    annot=True, fmt='.1f',
+    cmap='RdBu_r', center=0,
+    linewidths=0.4, linecolor='gray',
+    xticklabels=[f'{s}%' for s in SEVERITIES],
+    yticklabels=cat_labels,
+    cbar_kws={'label': 'Relative Change [%]', 'shrink': 0.7}
+)
+ax.set_xlabel('Damper Leakage Severity', fontsize=10)
+ax.set_ylabel('Signal  [E=Electrical, M=Mechanical]', fontsize=10)
+ax.set_title('Signal Sensitivity Heatmap — Relative Change vs. Healthy Baseline\n'
+             '(Top 20 Signals by Mean |ΔRel|)', fontsize=11, fontweight='bold')
+plt.xticks(rotation=0)
+plt.yticks(rotation=0, fontsize=8.5)
+plt.tight_layout()
+plt.savefig(f'{OUTPUT_DIR}/fig_sensitivity_heatmap.pdf', bbox_inches='tight')
+plt.savefig(f'{OUTPUT_DIR}/fig_sensitivity_heatmap.png', dpi=300, bbox_inches='tight')
+plt.show()
+print("Sensitivity heatmap saved.")
+
+
+# %%
+# ============================================================
+# CELL 16: Summary Printout — Paper-Ready Numbers
+# ============================================================
+print("=" * 60)
+print("PAPER-READY SUMMARY — FILL INTO SKELETON DOCX")
+print("=" * 60)
+
+print(f"\n[§4.2 Dataset Volume]")
+print(f"  Total rows (all severities + healthy): {len(master)}")
+print(f"  Operational rows (system-on filtered): {len(master_op)}")
+print(f"  Rows per severity: ~{len(master_op) // 6}")
+
+print(f"\n[§5.2 FIR Table]")
+for s in SEVERITIES:
+    if 'TOTAL_kWh' in fir_table.columns:
+        print(f"  S{s}: FIR(total) = {fir_table.loc[s,'TOTAL_kWh']:+.2f}%")
+
+print(f"\n[§5.4 Sensitivity — Top 5 Electrical]")
+for i, sig in enumerate(top5_elec, 1):
+    val = sensitivity[sensitivity['Signal']==sig]['Mean_AbsRelChange_%'].values[0]
+    print(f"  {i}. {sig.split(':')[-1].split('[')[0].strip()[:50]:50s} {val:.2f}%")
+
+print(f"\n[§5.4 Sensitivity — Top 5 Mechanical]")
+for i, sig in enumerate(top5_mech, 1):
+    val = sensitivity[sensitivity['Signal']==sig]['Mean_AbsRelChange_%'].values[0]
+    print(f"  {i}. {sig.split(':')[-1].split('[')[0].strip()[:50]:50s} {val:.2f}%")
+
+print(f"\n[§5.5 Binary Classification]")
+print(f"  Accuracy  : {acc*100:.2f}%")
+print(f"  Precision : {prec*100:.2f}%")
+print(f"  Recall    : {rec*100:.2f}%")
+print(f"  F1-Score  : {f1*100:.2f}%")
+
+print(f"\n[§3.1 Dataset Files]")
+print(f"  Peak cooling representative day: {peak_day}")
+print(f"  Fan proxy column used: {FAN_COL}")
+print(f"  Cooling proxy column used: {COOL_COL}")
+print(f"  Electrical signals identified: {len(elec_cols)}")
+print(f"  Mechanical signals identified: {len(mech_cols)}")
+
+print(f"\nAll output files saved to: {OUTPUT_DIR}")
+print("=" * 60)
