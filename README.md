@@ -1,12 +1,36 @@
-# HVAC-ACMV-dataset
-The repository targets EnergyPlus v23.2 and OpenStudio SDK v3.7.0, and is released under the Creative Commons CC-BY-4.0 license. Researchers can reproduce the annual simulation results by applying the provided ModelMeasure to the released OSM file and running the bundled simulation with the provided weather data.
-This GitHub repository provides a complete, reproducible simulation package for evaluating AHU fault impacts using EnergyPlus and OpenStudio. The dataset includes:
 
-OpenStudio Model: FRP_real_final_run_schedule_set_f3.osm, representing a calibrated AHU configuration.
-ModelMeasure Script: A custom Ruby script to inject fault scenarios into the EnergyPlus workflow.
-Weather File: A KL TMY (Typical Meteorological Year) .epw file for consistent climatic input.
-Analysis Notebook: A Python Jupyter Notebook for processing simulation outputs and calculating key fault impact metrics (e.g., energy penalties, control deviations).
 
-The repository targets EnergyPlus v23.2 and OpenStudio SDK v3.7.0, and is released under the Creative Commons CC-BY-4.0 license. Researchers can reproduce the annual simulation results by applying the provided ModelMeasure to the released OSM file and running the bundled simulation with the provided weather data.
+###### (Automatically generated documentation)
 
-This resource supports transparent benchmarking of fault scenarios and comparative evaluation of FDD methodologies.
+# AHU Damper Leakage Fault
+
+## Description
+Simulates outdoor air damper leakage by setting a minimum OA flow rate. This increases cooling load in hot climates.
+
+## Modeler Description
+Sets the Controller:OutdoorAir minimum outdoor air schedule to force a minimum leakage percentage even when economizer is off.
+
+## Measure Type
+ModelMeasure
+
+## Taxonomy
+
+
+## Arguments
+
+
+### Damper Leakage Level
+Percentage of design airflow that leaks through damper when closed
+**Name:** leakage_level,
+**Type:** Choice,
+**Units:** ,
+**Required:** true,
+**Model Dependent:** false
+
+**Choice Display Names** ["5% - Minor Leakage", "10% - Light Leakage", "15% - Moderate Leakage", "20% - Significant Leakage", "30% - Severe Leakage", "40% - Very Severe Leakage", "50% - Extreame Leakage"]
+
+
+
+
+
+
